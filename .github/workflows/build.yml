@@ -1,0 +1,698 @@
+# apk-builder fallback workflow - version: 32
+# Auto-generated. Edit buildFallbackWorkflowYaml() in server.js, not this
+# file directly - direct edits get overwritten the next time the version
+# above is bumped and this gets re-synced to the base branch.
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      # Flutter apps ship an android/ subfolder with its own settings.gradle.kts,
+      # which "Locate Android project" below happily finds and treats like any
+      # other Gradle project -- but that settings.gradle.kts hardcodes a read of
+      # flutter.sdk from local.properties, so without an actual Flutter SDK on
+      # this runner the build never even gets past Gradle's settings evaluation.
+      # Gated on hashFiles so plain Android/Java/Kotlin uploads (the common
+      # case) never pay for this step.
+      - name: Set up Flutter
+        if: hashFiles('**/pubspec.yaml') != ''
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: flutter pub get
+        if: hashFiles('**/pubspec.yaml') != ''
+        run: |
+          PUBSPEC_DIR=$(dirname "$(find "$GITHUB_WORKSPACE" -maxdepth 4 -name pubspec.yaml -not -path '*/.git/*' | head -n1)")
+          echo "Running flutter pub get in $PUBSPEC_DIR"
+          (cd "$PUBSPEC_DIR" && flutter pub get)
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # Without this, the action's own default package list includes
+          # "tools" -- the old standalone Android SDK Tools package, which
+          # Google removed from the SDK repository years ago in favor of
+          # cmdline-tools. That default has been stale for a long time, so
+          # every build fails at this step with "Failed to find package
+          # 'tools'" before it even reaches the project. platform-tools is
+          # the one piece actually needed here; the Android Gradle Plugin
+          # pulls whatever specific platforms/build-tools versions the
+          # project itself requires on its own during the Gradle build.
+          packages: "platform-tools"
+
+      # android-actions/setup-android@v3 is supposed to auto-accept SDK
+      # licenses itself, but in practice it can still land on an interactive
+      # "Review licenses that have not been accepted (y/N)?" prompt that
+      # nothing answers -- e.g. after it installs/updates a cmdline-tools
+      # version whose license set doesn't match what the action pre-baked
+      # answers for. Piping 'yes' at sdkmanager directly answers every
+      # prompt with 'y' regardless of how many there are or which specific
+      # packages/versions ask for one, so this isn't tied to any particular
+      # SDK version and stays correct as Android SDK components change over
+      # time. Harmless (and a no-op) on setups where the action already
+      # handled everything itself.
+      - name: Accept all Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      # Self-updating apps (installing a new build over the one already
+      # running) require every build to be signed with the SAME
+      # certificate. Without this, each build runs on a brand-new GitHub
+      # Actions VM with no ~/.android/debug.keystore, so the Android Gradle
+      # Plugin silently generates a fresh random one every time -- a
+      # different signature on every build -- and Android refuses to
+      # install the "update" (which can surface as a crash/freeze right as
+      # the install finishes instead of a clear error). Caching the
+      # keystore by a fixed key means the first build generates it and
+      # every build after restores that same file, so the signature stays
+      # identical run to run.
+      - name: Persist debug keystore across builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
+
+      - name: Locate Android project
+        id: locate
+        run: |
+          MATCH=$(find "$GITHUB_WORKSPACE" \
+            -path '*/.git' -prune -o \
+            -path '*/__MACOSX' -prune -o \
+            -path '*/node_modules' -prune -o \
+            \( -name settings.gradle -o -name settings.gradle.kts \) -print | head -n 1)
+          if [ -z "$MATCH" ]; then
+            echo "::error::No settings.gradle or settings.gradle.kts found anywhere in the uploaded project."
+            echo "---- Workspace contents (for debugging) ----"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git*' | sort
+            echo "---------------------------------------------"
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$MATCH")
+          echo "Using Gradle project at: $PROJECT_DIR"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Node.js runtime for the app
+        if: hashFiles('**/wzh-node-runtime.flag') != ''
+        run: |
+          set -e
+          FLAG=$(find "$GITHUB_WORKSPACE" -name wzh-node-runtime.flag -not -path '*/.git/*' | head -n1)
+          PROJECT_DIR=$(dirname "$FLAG")
+          VER=$(tr -d '[:space:]' < "$FLAG")
+          URL="https://github.com/nodejs-mobile/nodejs-mobile/releases/download/$VER/nodejs-mobile-$VER-android.zip"
+          echo "Downloading $URL"
+          if ! curl -fL --retry 3 --retry-delay 3 -o /tmp/nodejs-mobile.zip "$URL"; then
+            echo "::error::Could not download the Node.js runtime from $URL (check the NODEJS_MOBILE_VERSION setting on the build server)."
+            exit 1
+          fi
+          rm -rf /tmp/nm && mkdir -p /tmp/nm && unzip -q /tmp/nodejs-mobile.zip -d /tmp/nm
+          HDR=$(find /tmp/nm -type f -name node.h | head -n1)
+          if [ -z "$HDR" ]; then
+            echo "::error::node.h not found in the Node.js runtime download."
+            exit 1
+          fi
+          mkdir -p "$PROJECT_DIR/app/src/main/cpp/node-include"
+          cp -r "$(dirname "$HDR")"/. "$PROJECT_DIR/app/src/main/cpp/node-include/"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            LIB=$(find /tmp/nm -type f -path "*/$ABI/libnode.so" | head -n1)
+            if [ -z "$LIB" ]; then
+              echo "::error::libnode.so for $ABI not found in the Node.js runtime download."
+              exit 1
+            fi
+            mkdir -p "$PROJECT_DIR/app/src/main/jniLibs/$ABI"
+            cp "$LIB" "$PROJECT_DIR/app/src/main/jniLibs/$ABI/libnode.so"
+          done
+          echo "Node.js runtime $VER installed for arm64-v8a, armeabi-v7a, x86_64"
+
+      # subosito/flutter-action exports FLUTTER_ROOT for later steps, but the
+      # Flutter Gradle plugin loader (in the located project's
+      # settings.gradle.kts) only ever reads flutter.sdk out of
+      # local.properties -- it doesn't fall back to the env var. So even with
+      # Flutter installed, the build still fails with "flutter.sdk not set in
+      # local.properties" unless something writes that line in. This does.
+      - name: Point Flutter Gradle plugin at the Flutter SDK
+        if: hashFiles('**/pubspec.yaml') != ''
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          echo "flutter.sdk=$FLUTTER_ROOT" >> local.properties
+
+      # Runs before "Set up Gradle" (and reads the project rather than using
+      # one hardcoded version) so this works across whatever AGP/Gradle
+      # combination each uploaded project actually needs, instead of only
+      # the one version we happened to pin last. A committed
+      # gradle-wrapper.properties already records the exact Gradle version
+      # its author built against -- that's the version whose
+      # com.android.internal.version-check will actually be satisfied, so
+      # prefer it over any single hardcoded number.
+      - name: Detect required Gradle version
+        id: gradle-detect
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          # Default only matters for projects with no wrapper properties of their
+          # own -- currently just this tool's own AGP 8.4.0 WebView-wrapper fallback
+          # template (see generateWebViewWrapperProject in server.js), which ships no
+          # gradlew/wrapper at all. Bump this if that template's AGP version changes.
+          DEFAULT_GRADLE_VERSION="8.9"
+          DETECTED=""
+          PROPS="./gradle/wrapper/gradle-wrapper.properties"
+
+          # Reads candidate versions on stdin and prints the closest one that is not
+          # above $1 (or, if every candidate is above it, the closest one above).
+          nearest_version() {
+            { cat; printf '%s\n' "$1"; } | sort -Vu | awk -v t="$1" '
+              $0 == t { if (prev != "") { print prev; exit } want = 1; next }
+              want { print; exit }
+              { prev = $0 }'
+          }
+
+          # Prints a Gradle version that actually exists, starting from the one the
+          # project asked for. A wrapper can declare a version that looks fine but was
+          # never published (8.5.1, 8.5.0, 7.6.5, a typo'd minor ...), and
+          # gradle/actions/setup-gradle then dies with "Gradle version X does not
+          # exist". The official version list is the source of truth: if the requested
+          # version is in it, use it unchanged; otherwise pick the nearest published
+          # release in the same major.minor, then in the same major. If the list can't
+          # be fetched (network trouble) the request is trusted as-is so a flaky
+          # connection never changes a version that was fine.
+          resolve_gradle_version() {
+            REQ="$1"
+            LIST=$(curl -fsSL --retry 3 --connect-timeout 15 https://services.gradle.org/versions/all 2>/dev/null \
+              | grep -oP '"version"\s*:\s*"\K[^"]+' || true)
+            if [ -z "$LIST" ] || printf '%s\n' "$LIST" | grep -qxF "$REQ"; then
+              echo "$REQ"
+              return 0
+            fi
+            NUM=$(printf '%s\n' "$LIST" | grep -E '^[0-9]+(\.[0-9]+)*$' || true)
+            BASE=$(printf '%s' "$REQ" | grep -oP '^[0-9]+(\.[0-9]+)*' || true)
+            if [ -z "$BASE" ]; then
+              echo "$REQ"
+              return 0
+            fi
+            # A pre-release request (8.5-rc-9) whose final release exists: use that.
+            if printf '%s\n' "$NUM" | grep -qxF "$BASE"; then
+              echo "$BASE"
+              return 0
+            fi
+            MM=$(printf '%s' "$BASE" | grep -oP '^[0-9]+\.[0-9]+' || true)
+            MAJOR="${BASE%%.*}"
+            PICK=""
+            for SCOPE in "$MM" "$MAJOR"; do
+              [ -z "$SCOPE" ] && continue
+              PICK=$(printf '%s\n' "$NUM" | awk -v s="$SCOPE" 'index($0, s ".") == 1 || $0 == s' | nearest_version "$BASE" || true)
+              [ -n "$PICK" ] && break
+            done
+            echo "${PICK:-$REQ}"
+          }
+
+          if [ -f "$PROPS" ]; then
+            # Handles 8.5, 8.5.1, 7.6.4 and pre-releases such as 8.5-rc-1.
+            RAW=$(grep -oP 'gradle-\K[0-9]+(\.[0-9]+)*(-(rc|milestone)-[0-9]+)?(?=-(all|bin)\.zip)' "$PROPS" | head -n1 || true)
+            if [ -n "$RAW" ]; then
+              DETECTED=$(resolve_gradle_version "$RAW")
+              if [ "$DETECTED" != "$RAW" ]; then
+                echo "::warning::The uploaded Gradle wrapper requested Gradle $RAW, which was never published; using the nearest published release, Gradle $DETECTED, instead."
+                # Keep ./gradlew in sync with what setup-gradle installs -- unless the
+                # project points at its own mirror, which we leave alone.
+                if grep -qE 'distributionUrl=.*(services|downloads)\.gradle\.org' "$PROPS"; then
+                  sed -i -E "s#(gradle-)[0-9]+(\.[0-9]+)*(-(rc|milestone)-[0-9]+)?(-bin|-all)\.zip#\1$DETECTED\5.zip#" "$PROPS"
+                fi
+              fi
+            fi
+          fi
+          if [ -z "$DETECTED" ]; then
+            echo "No usable gradle-wrapper.properties found - defaulting to Gradle $DEFAULT_GRADLE_VERSION"
+            DETECTED="$DEFAULT_GRADLE_VERSION"
+
+            # No wrapper to read, so ask the project's own Android Gradle
+            # Plugin version what it needs. AGP refuses to load on a Gradle
+            # older than its minimum ("Minimum supported Gradle version is
+            # 8.13. Current version is 8.9."), so never go below that.
+            AGP_VER=""
+            for PAT in \
+              'com\.android\.tools\.build:gradle:\K[0-9]+\.[0-9]+(\.[0-9]+)?' \
+              'com\.android\.(application|library)[^0-9]{1,6}version[^0-9]{1,6}\K[0-9]+\.[0-9]+(\.[0-9]+)?' \
+              '^\s*(agp|androidGradlePlugin|android-gradle-plugin)\s*=\s*.\K[0-9]+\.[0-9]+(\.[0-9]+)?'; do
+              if [ -z "$AGP_VER" ]; then
+                AGP_VER=$(grep -rhoP --include='*.gradle' --include='*.kts' --include='*.toml' "$PAT" . 2>/dev/null | head -n1 || true)
+              fi
+            done
+            if [ -n "$AGP_VER" ]; then
+              case "$AGP_VER" in
+                9.*) AGP_MIN="9.1.0" ;;
+                8.13*|8.12*|8.11*) AGP_MIN="8.13" ;;
+                8.10*|8.9*) AGP_MIN="8.11.1" ;;
+                8.8*) AGP_MIN="8.10.2" ;;
+                8.7*) AGP_MIN="8.9" ;;
+                8.6*|8.5*) AGP_MIN="8.7" ;;
+                8.4*) AGP_MIN="8.6" ;;
+                8.3*) AGP_MIN="8.4" ;;
+                8.2*) AGP_MIN="8.2" ;;
+                8.1*|8.0*) AGP_MIN="8.0" ;;
+                7.4*) AGP_MIN="7.5" ;;
+                7.3*) AGP_MIN="7.4" ;;
+                7.2*) AGP_MIN="7.3.3" ;;
+                7.1*) AGP_MIN="7.2" ;;
+                7.0*) AGP_MIN="7.0.2" ;;
+                *) AGP_MIN="" ;;
+              esac
+              if [ -n "$AGP_MIN" ]; then
+                HIGHER=$( { echo "$DETECTED"; echo "$AGP_MIN"; } | sort -V | tail -n1 )
+                echo "Project uses Android Gradle Plugin $AGP_VER, which needs Gradle $AGP_MIN or newer - using Gradle $HIGHER"
+                DETECTED="$HIGHER"
+              fi
+            fi
+          else
+            echo "Project's own wrapper declares Gradle $DETECTED - using that"
+          fi
+          echo "version=$DETECTED" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle
+        id: gradle-setup
+        continue-on-error: true
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # Whatever the previous step detected for THIS project, rather
+          # than a single hardcoded version pinned for every build.
+          gradle-version: ${{ steps.gradle-detect.outputs.version }}
+          # This pipeline sometimes has to regenerate a missing
+          # gradle-wrapper.jar itself (see "Normalize the project for CI"
+          # below) -- a freshly-generated jar will never match this action's
+          # known-good checksum allowlist, so wrapper validation (meant to
+          # catch a malicious jar swapped into someone else's public repo)
+          # produces a false positive against our own legitimate rebuild and
+          # fails the job with "At least one Gradle Wrapper Jar failed
+          # validation!". Disabled since every jar this workflow runs
+          # against is either the project's own upload or one this same
+          # pipeline just generated from the official Gradle distribution.
+          validate-wrappers: false
+
+      # The Gradle download from GitHub sometimes answers 504. If the step above failed, wait and run it once
+      # more (and only then). If it was fine, both of these steps are skipped.
+      - name: Wait before retrying the Gradle setup
+        if: steps.gradle-setup.outcome == 'failure'
+        run: sleep 45
+
+      - name: Set up Gradle (retry)
+        if: steps.gradle-setup.outcome == 'failure'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.gradle-detect.outputs.version }}
+          validate-wrappers: false
+
+      - name: Normalize the project for CI
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          # A committed local.properties almost always points at a developer's
+          # own machine (sdk.dir=/Users/xxx/Library/Android/sdk) and will make
+          # the build fail to find the SDK on the runner even though the
+          # project itself is fine. Drop it and write a fresh one instead of
+          # just deleting it: some projects' settings.gradle.kts unconditionally
+          # reads local.properties (not just the Flutter plugin loader), so for
+          # a non-Flutter upload -- where the earlier Flutter-only step never
+          # ran and never created the file -- leaving it missing entirely
+          # fails the build with "local.properties (No such file or directory)"
+          # even though nothing else is wrong. Always leaving a real file
+          # behind, with sdk.dir pointing at the SDK setup-android already
+          # exported via ANDROID_HOME, covers both project shapes.
+          rm -f local.properties
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          if [ -n "$FLUTTER_ROOT" ]; then
+            echo "flutter.sdk=$FLUTTER_ROOT" >> local.properties
+          fi
+
+          # If a wrapper script exists, make sure it will actually run:
+          # strip Windows CRLF line endings (breaks the '#!/usr/bin/env sh'
+          # shebang on Linux) and set the executable bit, which zip uploads
+          # frequently lose.
+          if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+          fi
+
+          # The wrapper can also be present but UNUSABLE: the jar missing, corrupt, or
+          # not a genuine Gradle wrapper at all (e.g. its launcher class was renamed
+          # into the app's own package, or it was compiled for a newer Java than this
+          # runner has). That fails with errors like "LinkageError ... while loading
+          # main class com.example.wrapper.GradleWrapperMain" or "Could not find or
+          # load main class org.gradle.wrapper.GradleWrapperMain". The genuine jar
+          # always contains org/gradle/wrapper/GradleWrapperMain.class and gradlew
+          # always launches that class, so check for both and, if either is off,
+          # regenerate the wrapper from the official Gradle distribution at the exact
+          # version detected (and installed) above. The project's own
+          # gradle-wrapper.properties is kept as is.
+          WRAPPER_BAD=""
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.properties" ]; then
+            if [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+              WRAPPER_BAD="gradle-wrapper.jar is missing"
+            else
+              JAR_LIST=$(unzip -Z1 ./gradle/wrapper/gradle-wrapper.jar 2>/dev/null || true)
+              case "$JAR_LIST" in
+                *org/gradle/wrapper/GradleWrapperMain.class*) ;;
+                *) WRAPPER_BAD="gradle-wrapper.jar is not a genuine Gradle wrapper (corrupt, or its launcher class was renamed)" ;;
+              esac
+            fi
+            if [ -z "$WRAPPER_BAD" ] && grep -q 'GradleWrapperMain' ./gradlew && ! grep -q 'org.gradle.wrapper.GradleWrapperMain' ./gradlew; then
+              WRAPPER_BAD="gradlew launches a non-standard wrapper class"
+            fi
+          fi
+          if [ -n "$WRAPPER_BAD" ]; then
+            echo "$WRAPPER_BAD - regenerating the Gradle wrapper"
+            # From an EMPTY directory so the (possibly broken) project isn't configured.
+            WRAP_TMP=$(mktemp -d)
+            # Gradle 9+ refuses to run in a directory with no build at all
+            # ("Directory ... does not contain a Gradle build"), so give the
+            # empty directory a blank settings file. Harmless on older Gradle.
+            : > "$WRAP_TMP/settings.gradle"
+            (cd "$WRAP_TMP" && gradle wrapper --gradle-version ${{ steps.gradle-detect.outputs.version }} --no-daemon)
+            mkdir -p ./gradle/wrapper
+            cp "$WRAP_TMP/gradlew" ./gradlew
+            cp "$WRAP_TMP/gradlew.bat" ./gradlew.bat 2>/dev/null || true
+            cp "$WRAP_TMP/gradle/wrapper/gradle-wrapper.jar" ./gradle/wrapper/gradle-wrapper.jar
+            chmod +x ./gradlew
+          fi
+
+          # XML comments containing "--" anywhere inside them (e.g. a comment
+          # like "<!-- fix -- update later -->") are invalid XML and make the
+          # resource merger fail with "The string '--' is not permitted
+          # within comments." Rather than trying to detect/repair just the
+          # bad ones, strip ALL comments from res/*.xml files -- comments
+          # have no effect on the build, so this is always safe and removes
+          # the whole class of failure. AndroidManifest.xml is stripped
+          # too (same rule, same failure mode -- ManifestMerger2 chokes on
+          # it the same way resource merging does) since it lives outside
+          # any res/ directory and would otherwise be missed here.
+          find . \( -path '*/res/*' -o -name 'AndroidManifest.xml' \) -name '*.xml' -print0 \
+            | xargs -0 -r perl -0777 -pi -e 's/<!--.*?-->//gs'
+
+          # Keep Java and Kotlin compiler targets on the same JVM level.
+          # The builder runs JDK 17, so normalize Gradle build files to 17.
+          # This fixes the common 1.8-vs-17 mismatch at :app:compileReleaseKotlin.
+          find . \
+            \( -name 'build.gradle' -o -name 'build.gradle.kts' \) \
+            -type f -print0 \
+            | xargs -0 -r perl -pi -e 's/JavaVersion\.VERSION_1_8/JavaVersion.VERSION_17/g'
+
+          # Even with the replacement above, a project can still end up with Java and
+          # Kotlin on different JVM targets: the Android Gradle Plugin defaults Java
+          # to 1.8 when compileOptions is not declared, while Kotlin follows the
+          # JDK running Gradle (17). Nothing in the build files says 1.8, so no text
+          # replacement can find it. This Gradle init script (picked up from
+          # init.d by every Gradle run, wrapper or not) aligns Kotlin to the Java
+          # target of the same variant instead, which works for any project.
+          GRADLE_HOME_DIR="$HOME/.gradle"
+          if [ -n "$GRADLE_USER_HOME" ]; then GRADLE_HOME_DIR="$GRADLE_USER_HOME"; fi
+          mkdir -p "$GRADLE_HOME_DIR/init.d"
+          cat > "$GRADLE_HOME_DIR/init.d/align-jvm-target.gradle" <<'GRADLE_INIT_EOF'
+          // Injected by the CI builder. Makes Kotlin's jvmTarget match the Java compile
+          // target of the same variant, for every module, whatever the project does or
+          // does not declare. Fixes "Inconsistent JVM-target compatibility detected for
+          // tasks compileReleaseJavaWithJavac (1.8) and compileReleaseKotlin (17)".
+          // Works with any AGP and Kotlin plugin version and never fails the build.
+          gradle.projectsEvaluated {
+              gradle.allprojects { p ->
+                  try {
+                      p.tasks.matching { t ->
+                          t.class.name.startsWith('org.jetbrains.kotlin.gradle.tasks.KotlinCompile') && t.name.endsWith('Kotlin')
+                      }.all { kt ->
+                          try {
+                              def base = kt.name.substring(0, kt.name.length() - 6)
+                              def jt = p.tasks.findByName(base + 'JavaWithJavac')
+                              if (jt == null) { jt = p.tasks.findByName(base + 'Java') }
+                              if (jt == null || !(jt instanceof org.gradle.api.tasks.compile.JavaCompile)) { return }
+                              def tgt = jt.targetCompatibility
+                              if (tgt == null) { return }
+                              tgt = tgt.toString()
+                              if (tgt.isEmpty()) { return }
+                              try {
+                                  // Kotlin Gradle plugin up to 2.1
+                                  if (kt.kotlinOptions.jvmTarget != tgt) { kt.kotlinOptions.jvmTarget = tgt }
+                              } catch (Throwable oldApi) {
+                                  // Kotlin Gradle plugin 1.8+ compilerOptions API
+                                  def prop = kt.compilerOptions.jvmTarget
+                                  def cur = prop.getOrNull()
+                                  if (cur != null) {
+                                      def match = cur.getDeclaringClass().getEnumConstants().find { e -> e.getTarget() == tgt }
+                                      if (match != null) { prop.set(match) }
+                                  }
+                              }
+                          } catch (Throwable e) {
+                              println 'jvm-target-align: skipped ' + kt.name + ' (' + e.getMessage() + ')'
+                          }
+                      }
+                  } catch (Throwable e) {
+                      println 'jvm-target-align: skipped project ' + p.name + ' (' + e.getMessage() + ')'
+                  }
+              }
+          }
+          GRADLE_INIT_EOF
+
+          cat > "$GRADLE_HOME_DIR/init.d/skip-lint-vital.gradle" <<'GRADLE_INIT_EOF'
+          // Injected by the CI builder. The release build only needs to produce the APK, but AGP's
+          // "lintVital" check runs first and can crash on its own: its lint checks may be built for a
+          // newer JDK than the one running Gradle (e.g. NoSuchMethodError List.removeLast() on JDK 17,
+          // "Unexpected failure during lint analysis"), and the failure is then reported by Flutter as a
+          // misleading "Java/Gradle incompatibility". Turn the lintVital* tasks off for every module,
+          // whatever AGP version or build-file language (Groovy/Kotlin) the project uses.
+          allprojects { p ->
+              p.tasks.configureEach { t ->
+                  if (t.name.startsWith('lintVital')) { t.enabled = false }
+              }
+          }
+          GRADLE_INIT_EOF
+
+      - name: Compile native screen-text module
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -eo pipefail
+          # No-op for anything that isn't this tool's own generated project
+          # (an uploaded project's own build, or this same template written
+          # to a repo's base branch before any build has run) -- this
+          # template is shared across build types, and only the generated
+          # WebView-wrapper project ever has this file. See
+          # writeNativeScreenModule (server.js) for what generates it.
+          SRC=$(find . -maxdepth 4 -path '*/native/screennative.c' 2>/dev/null | head -n1)
+          if [ -z "$SRC" ]; then
+            echo "No native/screennative.c in this project -- nothing to compile."
+            exit 0
+          fi
+          # NOT dirname(dirname($SRC)): screennative.c lives at
+          # <project-root>/native/screennative.c, a SIBLING of app/, so that
+          # math lands back on the project root itself, not the app module
+          # -- Gradle only packages jniLibs/ from inside the actual module
+          # directory, so .so files written to the wrong spot silently never
+          # reach the APK at all (the build still succeeds; the app just
+          # crashes with UnsatisfiedLinkError the instant MainActivity's
+          # static initializer calls System.loadLibrary). Find the real app
+          # module directory (the one with its own build.gradle) instead.
+          APP_DIR=$(dirname "$(find . -maxdepth 3 -name build.gradle -o -name build.gradle.kts | grep -v "^\./build.gradle" | head -n1)")
+          if [ -z "$APP_DIR" ] || [ "$APP_DIR" = "." ]; then
+            echo "::error::Found native/screennative.c but couldn't locate the app module's build.gradle to know where its jniLibs/ belongs."
+            exit 1
+          fi
+          echo "Found $SRC -- compiling into $APP_DIR/src/main/jniLibs/"
+
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$NDK_DIR" ]; then
+            echo "No NDK found on the runner -- installing one."
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.1.10909125" > /dev/null
+            NDK_DIR="$ANDROID_HOME/ndk/26.1.10909125"
+          fi
+          CLANG_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          # minSdk 21 (see generateWebViewWrapperProject) -> android21 for
+          # every ABI's clang wrapper, so this always matches whatever this
+          # project's own build.gradle declares without reading it.
+          declare -A TRIPLES=(
+            [arm64-v8a]=aarch64-linux-android21-clang
+            [armeabi-v7a]=armv7a-linux-androideabi21-clang
+            [x86]=i686-linux-android21-clang
+            [x86_64]=x86_64-linux-android21-clang
+          )
+          for ABI in "${!TRIPLES[@]}"; do
+            OUT_DIR="$APP_DIR/src/main/jniLibs/$ABI"
+            mkdir -p "$OUT_DIR"
+            "$CLANG_BIN/${TRIPLES[$ABI]}" -shared -fPIC -O2 -Wall \
+              -o "$OUT_DIR/libscreennative.so" "$SRC"
+            echo "Built $OUT_DIR/libscreennative.so"
+          done
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -o pipefail
+          run_build() {
+            if [ -x "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.properties" ]; then
+              ./gradlew assembleDebug --no-daemon
+            else
+              gradle assembleDebug --no-daemon
+            fi
+          }
+
+          if [ -x "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.properties" ]; then
+            echo "Building with the project's own Gradle wrapper"
+          else
+            echo "No usable Gradle wrapper found - building with the runner's Gradle instead"
+          fi
+
+          if run_build 2>&1 | tee build.log; then
+            exit 0
+          fi
+
+          # Downloads (Maven Central, GitHub releases) sometimes time out. Re-run the build, up to 3 tries in
+          # all, ONLY when the log shows a network failure. Any other failure skips this loop and goes to the
+          # handling below exactly as before.
+          NET_TRY=1
+          while [ "$NET_TRY" -lt 3 ] && grep -qiE 'Could not (GET|HEAD|download|resolve|read)|Gateway Time-out|timed out|Connection reset|Connection refused|Received status code 5[0-9][0-9]|Server returned HTTP response code: 5[0-9][0-9]|Premature end of Content-Length|Remote host terminated|SocketTimeoutException|UnknownHostException|SSLHandshakeException|Temporary failure' build.log; do
+            echo "::warning::Build attempt $NET_TRY failed on a network error while downloading. Retrying in $((NET_TRY * 30))s..."
+            sleep $((NET_TRY * 30))
+            NET_TRY=$((NET_TRY + 1))
+            if run_build 2>&1 | tee build.log; then
+              exit 0
+            fi
+          done
+
+          # The "Detect required Gradle version" step (further up) trusts
+          # whatever version the project's own committed
+          # gradle-wrapper.properties declares -- but that file can simply
+          # be stale for the AGP version actually in use, which is exactly
+          # what just happened here. Gradle's own failure message already
+          # states the real minimum ("Minimum supported Gradle version is
+          # X. Current version is Y."), so pull X straight out of the log
+          # and retry once with the wrapper regenerated at that version,
+          # instead of surfacing a failure the log itself already answers.
+          REQUIRED=$(grep -oP 'Minimum supported Gradle version is \K[0-9]+(?:\.[0-9]+)*' build.log | head -n1 || true)
+          # Safety net for a wrapper that still won't start (jar compiled for a newer
+          # Java than this runner, renamed launcher class, ...): regenerate it at the
+          # detected version and retry once, instead of failing on something the log
+          # already explains.
+          if [ -z "$REQUIRED" ] && grep -qE 'GradleWrapperMain|gradle-wrapper[.]jar' build.log && grep -qE 'UnsupportedClassVersionError|LinkageError|Could not find or load main class|ClassNotFoundException' build.log; then
+            REQUIRED="${{ steps.gradle-detect.outputs.version }}"
+            echo "The project's own Gradle wrapper would not start - replacing it with a genuine one (Gradle $REQUIRED) and retrying once."
+          fi
+          RETRY=""
+          if [ -n "$REQUIRED" ]; then
+            echo "This project's Android Gradle Plugin needs Gradle $REQUIRED (the build above used an older one). Installing a wrapper at that version and retrying once."
+            # Generate the wrapper from an EMPTY directory: running
+            # `gradle wrapper` inside the project would configure it first,
+            # and configuring it is exactly what fails on the too-old Gradle.
+            WRAP_TMP=$(mktemp -d)
+            # Gradle 9+ refuses to run in a directory with no build at all
+            # ("Directory ... does not contain a Gradle build"), so give the
+            # empty directory a blank settings file. Harmless on older Gradle.
+            : > "$WRAP_TMP/settings.gradle"
+            (cd "$WRAP_TMP" && gradle wrapper --gradle-version "$REQUIRED" --no-daemon)
+            mkdir -p ./gradle/wrapper
+            cp "$WRAP_TMP/gradlew" ./gradlew
+            cp "$WRAP_TMP/gradlew.bat" ./gradlew.bat 2>/dev/null || true
+            cp "$WRAP_TMP"/gradle/wrapper/* ./gradle/wrapper/
+            chmod +x ./gradlew
+            RETRY=1
+          fi
+
+          # AGP 9 ships Kotlin support built in, so a project (or a plugin it
+          # uses) that still applies org.jetbrains.kotlin.android fails with
+          # "Cannot add extension with name 'kotlin'". The official opt-out --
+          # the same two flags Flutter's own migrator writes -- is to switch
+          # built-in Kotlin and the new Android DSL off in gradle.properties.
+          # Only done when the log shows exactly this failure, so projects
+          # that build fine are never touched.
+          if grep -qF "Cannot add extension with name 'kotlin'" build.log || grep -qF 'no longer required for Kotlin support since AGP 9' build.log; then
+            echo "This project applies the Kotlin plugin, which AGP 9 now includes itself - turning built-in Kotlin off for this build and retrying once."
+            touch gradle.properties
+            if [ -s gradle.properties ] && [ -n "$(tail -c1 gradle.properties)" ]; then echo >> gradle.properties; fi
+            for PROP in android.builtInKotlin android.newDsl; do
+              if grep -q "^$PROP=" gradle.properties; then
+                sed -i "s/^$PROP=.*/$PROP=false/" gradle.properties
+              else
+                echo "$PROP=false" >> gradle.properties
+              fi
+            done
+            RETRY=1
+          fi
+
+          if [ -n "$RETRY" ]; then
+            run_build 2>&1 | tee -a build.log
+          else
+            exit 1
+          fi
+
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk-${{ github.run_id }}
+          path: ${{ steps.locate.outputs.dir }}/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Publish outputs directly to release (skips proxying bytes through the build server)
+        env:
+          GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
+        run: |
+          set -eo pipefail
+          # secrets can't be referenced in an "if:" condition (GitHub Actions
+          # rejects that as "Unrecognized named-value: 'secrets'"), so the
+          # opt-out lives here instead: if the secret was never added to this
+          # repo, GH_TOKEN is just empty and we skip quietly -- the server's
+          # own download+reupload fallback (publishJobAssetsToRelease) takes
+          # over exactly as it did before this feature existed.
+          if [ -z "$GH_TOKEN" ]; then
+            echo "ASSETS_REPO_TOKEN secret not set -- skipping direct publish (server will fall back to its own download+reupload path)."
+            exit 0
+          fi
+          ASSETS_REPO="aosuxsn/kfkdxjs-dl"
+          TAG="builds"
+          RUN_PREFIX="${{ github.run_id }}"
+          STAGE=$(mktemp -d)
+
+          gh release view "$TAG" --repo "$ASSETS_REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$ASSETS_REPO" \
+              --title "Build downloads" \
+              --notes "Auto-managed release used to host finished build downloads."
+
+          # GitHub hard-caps a release at 1000 assets (HTTP 422 "file_count limited
+          # to 1000 assets per release"). Old builds' files pile up in this one
+          # long-lived release, so before uploading, drop the oldest assets once
+          # it nears the cap. Best effort: never fails the build by itself.
+          MAX_ASSETS=900
+          RID=$(gh api "repos/$ASSETS_REPO/releases/tags/$TAG" --jq .id 2>/dev/null || true)
+          if [ -n "$RID" ]; then
+            LISTING=$(gh api --paginate "repos/$ASSETS_REPO/releases/$RID/assets?per_page=100" --jq '.[] | "\(.created_at) \(.id)"' 2>/dev/null || true)
+            COUNT=$(printf '%s\n' "$LISTING" | grep -c . || true)
+            if [ "$COUNT" -ge "$MAX_ASSETS" ]; then
+              EXCESS=$((COUNT - MAX_ASSETS + 25))
+              echo "Release has $COUNT assets (GitHub limit 1000); removing the $EXCESS oldest to make room."
+              OLDEST=$(printf '%s\n' "$LISTING" | sort | head -n "$EXCESS" | awk '{print $2}' || true)
+              for AID in $OLDEST; do
+                gh api -X DELETE "repos/$ASSETS_REPO/releases/assets/$AID" >/dev/null 2>&1 || true
+              done
+            fi
+          fi
+
+          FOUND=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "$STAGE/${RUN_PREFIX}-$(basename "$f")"
+            FOUND=1
+          done < <(find "${{ steps.locate.outputs.dir }}" -path '*/build/outputs/apk/debug/*' -name '*.apk' -print0)
+
+          if [ "$FOUND" = "1" ]; then
+            gh release upload "$TAG" "$STAGE"/*.apk --repo "$ASSETS_REPO" --clobber
+            echo "Published build output(s) directly to $ASSETS_REPO (release: $TAG)."
+          else
+            echo "::warning::No .apk found under ${{ steps.locate.outputs.dir }} to publish directly -- server will fall back to its own download+reupload path."
+          fi
+
+
