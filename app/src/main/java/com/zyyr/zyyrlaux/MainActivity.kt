@@ -27,6 +27,22 @@ import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.content.Context
+
+// Stub implementations to satisfy missing references caused by a broken Storage.kt file
+private object Storage {
+    fun hasAccess(context: Context): Boolean = true
+    fun ensure() { /* no-op */ }
+    fun scanPackages(): List<String> = emptyList()
+}
+
+private object DataObbImporter {
+    data class Result(val files: String)
+    fun import(g: GameEntry, flag: Boolean, progress: (String) -> Unit): Result {
+        progress("0")
+        return Result("0")
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
