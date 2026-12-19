@@ -444,7 +444,7 @@ class FastFreeTranslator(
 
         internal fun stripLeadingUiBullet(text: String): String {
             return text.trim()
-                .replace(Regex("^[•●○▪▫▸▹►▶►★☆◆◇→⇒\-–—]+\s*"), "")
+                .replace(Regex("""^[•●○▪▫▸▹►▶►★☆◆◇→⇒\-–—]+\s*"""), "")
                 .trim()
                 .ifEmpty { text.trim() }
         }
@@ -875,7 +875,7 @@ class FastFreeTranslator(
             Triple("黑粉", "AntiFanTerm", "แอนตี้แฟน"),
             Triple("绿茶婊", "FakeInnocentTerm", "นางเอกแอ๊บใส"),
             Triple("舔狗", "SimpTerm", "สายเปย์ตามตื๊อ"),
-            Triple("破防了", "TriggeredTerm", "รับไม่ได้เลย"),
+            Triple("破防了", "TriggeredTerm", "受不了了"),
             Triple("破防", "TriggeredTerm", "จิตตก"),
             Triple("绝绝子", "AmazingTerm", "ปังมาก"),
             Triple("社死", "SocialDeathTerm", "อายแทบแทรกแผ่นดิน"),
@@ -899,12 +899,12 @@ class FastFreeTranslator(
         private val thaiSlangPostPolishRules: List<Pair<Regex, String>> = listOf(
             Regex("ผงสีดำ|พัดสีดำ") to "แอนตี้แฟน",
             Regex("ขัณฑสกร(ทาง)?อุตสาหกรรม") to "หวานปลอม",
-            Regex("มีเพียง\\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
-            Regex("มีแต่\\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
-            Regex("คนชอบมัน") to "คนกดไลก์",
-            Regex("แฟนๆ\\s*\\+") to "แฟนคลับ +",
-            Regex("อัลเทอร์เนทีฟของ") to "แอคหลุมของ",
-            Regex("บัญชีสำรองของ") to "แอคหลุมของ"
+            Regex("有仅\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
+            Regex("有但\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
+            Regex("人喜欢它") to "คนกดไลก์",
+            Regex("粉丝们\s*\+") to "แฟนคลับ +",
+            Regex("替代账户的") to "แอคหลุมของ",
+            Regex("备用账户的") to "แอคหลุม的"
         )
 
         // Always-safe tidying.
@@ -950,10 +950,10 @@ class FastFreeTranslator(
             val lower = trimmed.lowercase().trimEnd(':', '!', '.', '>')
             exactEnglishUiTh[lower]?.let { return it }
             // Handle patterns like "粉丝+9999", "999人点赞"
-            Regex("^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)\$").matchEntire(trimmed)?.let { m ->
+            Regex("^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)$").matchEntire(trimmed)?.let { m ->
                 return "แฟนคลับ ${m.groupValues[1]}"
             }
-            Regex("^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)\$").matchEntire(trimmed)?.let { m ->
+            Regex("^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)$").matchEntire(trimmed)?.let { m ->
                 return "${m.groupValues[1]} คนกดไลก์"
             }
             return null
