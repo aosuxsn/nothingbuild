@@ -624,7 +624,7 @@ class FastFreeTranslator(
             "弹幕" to "คอมเมนต์วิ่ง",
             "彈幕" to "คอมเมนต์วิ่ง",
             "破防" to "จิตตก",
-            "破防了" to "รับไม่ได้แล้ว",
+            "破防了" to "受不了了",
             "绝绝子" to "ปังมาก",
             "卧槽" to "เชี่ย",
             "我靠" to "โอ้โห",
@@ -899,10 +899,10 @@ class FastFreeTranslator(
         private val thaiSlangPostPolishRules: List<Pair<Regex, String>> = listOf(
             Regex("ผงสีดำ|พัดสีดำ") to "แอนตี้แฟน",
             Regex("ขัณฑสกร(ทาง)?อุตสาหกรรม") to "หวานปลอม",
-            Regex("有仅\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
-            Regex("有但\s*แอนตี้แฟน") to "ก็มีแอนตี้แฟน",
+            Regex("""有仅\s*แอนตี้แฟน""") to "ก็มีแอนตี้แฟน",
+            Regex("""有但\s*แอนตี้แฟน""") to "ก็มีแอนตี้แฟน",
             Regex("人喜欢它") to "คนกดไลก์",
-            Regex("粉丝们\s*\+") to "แฟนคลับ +",
+            Regex("""粉丝们\s*\+\""") to "แฟนคลับ +",
             Regex("替代账户的") to "แอคหลุมของ",
             Regex("备用账户的") to "แอคหลุม的"
         )
@@ -924,7 +924,7 @@ class FastFreeTranslator(
             val cjkCount = s.count { it.code in 0x4E00..0x9FFF }
             if (cjkCount >= 4) {
                 // Strip leading single garbled/unusual Latin token glued immediately before Chinese subtitle
-                val leadMatch = Regex("^([A-Za-z0-9._\\-]{2,14})\\s+(?=[\\u4E00-\\u9FFF【「])").find(s)
+                val leadMatch = Regex("""^([A-Za-z0-9._\\-]{2,14})\\s+(?=[\\u4E00-\\u9FFF【「])""").find(s)
                 if (leadMatch != null) {
                     val leadTok = leadMatch.groupValues[1]
                     val isKnownValidPrefix = leadTok.equals("Boss", ignoreCase = true) ||
@@ -950,10 +950,10 @@ class FastFreeTranslator(
             val lower = trimmed.lowercase().trimEnd(':', '!', '.', '>')
             exactEnglishUiTh[lower]?.let { return it }
             // Handle patterns like "粉丝+9999", "999人点赞"
-            Regex("^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)\$").matchEntire(trimmed)?.let { m ->
+            Regex("""^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)$""").matchEntire(trimmed)?.let { m ->
                 return "แฟนคลับ ${m.groupValues[1]}"
             }
-            Regex("^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)\$").matchEntire(trimmed)?.let { m ->
+            Regex("""^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)$""").matchEntire(trimmed)?.let { m ->
                 return "${m.groupValues[1]} คนกดไลก์"
             }
             return null
@@ -969,8 +969,8 @@ class FastFreeTranslator(
                 }
             }
             // English internet slang: "girlfriend's alt" / "my alt" -> natural Thai "แอคหลุม"
-            if (Regex("(?i)\\balt\\b").containsMatchIn(working)) {
-                working = working.replace(Regex("(?i)\\balt\\b"), "AltAccountTerm")
+            if (Regex("""(?i)\\balt\\b""").containsMatchIn(working)) {
+                working = working.replace(Regex("""(?i)\\balt\\b"""), "AltAccountTerm")
                 replacements.add("AltAccountTerm" to "แอคหลุม")
             }
             return working to replacements
