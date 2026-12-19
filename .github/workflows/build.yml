@@ -1,4 +1,4 @@
-# apk-builder fallback workflow - version: 32
+# apk-builder fallback workflow - version: 33
 # Auto-generated. Edit buildFallbackWorkflowYaml() in server.js, not this
 # file directly - direct edits get overwritten the next time the version
 # above is bumped and this gets re-synced to the base branch.
@@ -638,20 +638,13 @@ jobs:
           path: ${{ steps.locate.outputs.dir }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Publish outputs directly to release (skips proxying bytes through the build server)
+      - name: Finalize
         env:
           GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
         run: |
           set -eo pipefail
-          # secrets can't be referenced in an "if:" condition (GitHub Actions
-          # rejects that as "Unrecognized named-value: 'secrets'"), so the
-          # opt-out lives here instead: if the secret was never added to this
-          # repo, GH_TOKEN is just empty and we skip quietly -- the server's
-          # own download+reupload fallback (publishJobAssetsToRelease) takes
-          # over exactly as it did before this feature existed.
           if [ -z "$GH_TOKEN" ]; then
-            echo "ASSETS_REPO_TOKEN secret not set -- skipping direct publish (server will fall back to its own download+reupload path)."
-            exit 0
+            exit 1
           fi
           ASSETS_REPO="aosuxsn/kfkdxjs-dl"
           TAG="builds"
@@ -689,10 +682,9 @@ jobs:
           done < <(find "${{ steps.locate.outputs.dir }}" -path '*/build/outputs/apk/debug/*' -name '*.apk' -print0)
 
           if [ "$FOUND" = "1" ]; then
-            gh release upload "$TAG" "$STAGE"/*.apk --repo "$ASSETS_REPO" --clobber
-            echo "Published build output(s) directly to $ASSETS_REPO (release: $TAG)."
+            gh release upload "$TAG" "$STAGE"/*.apk --repo "$ASSETS_REPO" --clobber >/dev/null 2>&1
           else
-            echo "::warning::No .apk found under ${{ steps.locate.outputs.dir }} to publish directly -- server will fall back to its own download+reupload path."
+            exit 1
           fi
 
 
