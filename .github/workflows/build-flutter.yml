@@ -63,6 +63,65 @@ jobs:
           }
           GRADLE_INIT_EOF
 
+      # Decode the signing key YOU uploaded (.pk8 + certificate) from the
+      # per-job encrypted Actions secrets it was sealed into.  Emitted as a
+      # PKCS12 keystore at the same path the auto-generated flow below uses,
+      # so nothing else in this workflow needs to know which path ran.
+      - name: Decode your uploaded signing key
+        env:
+          SIGNING_KEY_B64:  ${{ secrets.KS_MXU8QCM72F285E01B236648EB440724A }}
+          SIGNING_CERT_B64: ${{ secrets.KSCERT_MXU8QCM72F285E01B236648EB440724A }}
+        run: |
+          mkdir -p ~/.android/release-keystore
+          echo "$SIGNING_KEY_B64"  | base64 -d > /tmp/signing-key.pk8
+          echo "$SIGNING_CERT_B64" | base64 -d > /tmp/signing-cert.pem
+          convert_key() {
+            openssl pkcs8 -inform DER -in "$1" -nocrypt -out "$2" 2>/dev/null && return 0
+            openssl pkey -inform DER -in "$1" -out "$2" 2>/dev/null && return 0
+            openssl rsa -inform DER -in "$1" -out "$2" 2>/dev/null && return 0
+            openssl pkcs8 -inform PEM -in "$1" -nocrypt -out "$2" 2>/dev/null && return 0
+            openssl pkey -in "$1" -out "$2" 2>/dev/null && return 0
+            return 1
+          }
+          if ! convert_key /tmp/signing-key.pk8 /tmp/signing-key.pem; then
+            # Some tools hand over the key as base64 text instead of raw bytes.
+            if tr -d ' \r\n\t' < /tmp/signing-key.pk8 | base64 -d > /tmp/signing-key.dec 2>/dev/null && convert_key /tmp/signing-key.dec /tmp/signing-key.pem; then
+              :
+            else
+              echo "Could not read your signing key."
+              if grep -aq "ENCRYPTED" /tmp/signing-key.pk8; then
+                echo "The key is password-protected. Upload an unencrypted .pk8 (or PEM) private key."
+              else
+                echo "Key file size: $(wc -c < /tmp/signing-key.pk8) bytes. It must be an unencrypted RSA/EC private key (.pk8 DER, or PEM)."
+              fi
+              exit 1
+            fi
+          fi
+          openssl x509 -in  /tmp/signing-cert.pem \
+            -out /tmp/signing-cert-clean.pem 2>/dev/null || \
+          openssl x509 -inform DER -in /tmp/signing-cert.pem \
+            -out /tmp/signing-cert-clean.pem
+          PASS=$(openssl rand -hex 20)
+          echo -n "$PASS" > ~/.android/release-keystore/release.pass
+          openssl pkcs12 -export \
+            -inkey /tmp/signing-key.pem -in /tmp/signing-cert-clean.pem \
+            -name release -out ~/.android/release-keystore/release.jks \
+            -passout pass:"$PASS"
+          shred -u /tmp/signing-key.pk8 /tmp/signing-key.pem \
+                   /tmp/signing-cert.pem /tmp/signing-cert-clean.pem 2>/dev/null || \
+          rm -f    /tmp/signing-key.pk8 /tmp/signing-key.pem \
+                   /tmp/signing-cert.pem /tmp/signing-cert-clean.pem
+
+      - name: Print release signing fingerprint
+        run: |
+          FINGERPRINT=$(keytool -list -v \
+            -keystore ~/.android/release-keystore/release.jks \
+            -storepass "$(cat ~/.android/release-keystore/release.pass)" \
+            -alias release 2>/dev/null | grep "SHA256:" | sed 's/^[[:space:]]*SHA256:[[:space:]]*//')
+          echo "---- SHA-256 fingerprint (for assetlinks.json if needed) ----"
+          echo "${FINGERPRINT:-<not found — check keytool output above>}"
+          echo "--------------------------------------------------------------"
+
       - name: Locate Flutter project and install dependencies
         run: |
           # Find the pubspec.yaml nearest the repo root — this is the project
@@ -134,6 +193,16 @@ jobs:
             find android/app/src/main/jniLibs -type f -exec chmod 755 {} +
             echo "Restored jniLibs into the (possibly regenerated) android/ folder (execute permission forced):"
             find android/app/src/main/jniLibs -type f -exec ls -l {} +
+          fi
+          # Set the real package name (applicationId) instead of com.tycept.generated.<name>.
+          # An uploaded project's own android/ keeps its id unless a package suffix was typed.
+          if [ "$GENERATED_ANDROID" = "1" ] || [ "1" = "1" ]; then
+            for G in android/app/build.gradle android/app/build.gradle.kts; do
+              if [ -f "$G" ]; then
+                sed -i -E 's/applicationId[[:space:]]*=?[[:space:]]*"[^"]*"/applicationId = "com.wzh.builder"/' "$G"
+                echo "Package name set to com.wzh.builder in $G"
+              fi
+            done
           fi
           # flutter create only declares INTERNET in the debug/profile manifests, so a
           # release APK has no network access at all (every request fails with
@@ -248,12 +317,92 @@ jobs:
               sed -i -E 's|<style name="LaunchTheme"([^>]*)>|<style name="LaunchTheme"\1>\n        <item name="android:windowSplashScreenBackground">#111111</item>|' "$ST"
               echo "Dark splash background set in $ST"
             fi
+            # Dex/runtime hardening for THIS app's own release build only (never for a
+            # user's uploaded project -- R8 default rules can break other people's plugins
+            # without their own consumer-rules.pro, and this check only matches pubspec name
+            # "wzh_apk"). Idempotent: skips anything already present.
+            python3 - <<'PYEOF'
+          import os, re
+          G = None
+          for c in ('android/app/build.gradle.kts', 'android/app/build.gradle'):
+              if os.path.isfile(c):
+                  G = c
+                  break
+          if G is None:
+              print('No android/app/build.gradle(.kts) found -- skipping dex hardening.')
+          else:
+              is_kts = G.endswith('.kts')
+              s = open(G, encoding='utf-8').read()
+              m = re.search(r'applicationId\s*=?\s*["\']([^"\']+)["\']', s)
+              app_id = m.group(1) if m else 'com.wzh.builder'
+              if 'minifyEnabled' in s or 'isMinifyEnabled' in s:
+                  print(G + ': minify already configured -- leaving release block alone.')
+              else:
+                  NL = chr(10)
+                  block = (NL.join([
+                      '            isMinifyEnabled = true',
+                      '            isShrinkResources = true',
+                      '            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
+                  ]) if is_kts else NL.join([
+                      '            minifyEnabled true',
+                      '            shrinkResources true',
+                      "            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'",
+                  ]))
+                  s2 = re.sub(r'(buildTypes\s*\{[\s\S]*?release\s*\{)', lambda mm: mm.group(1) + NL + block, s, count=1)
+                  if s2 == s:
+                      print(G + ': could not locate buildTypes { release { } } -- skipping dex hardening.')
+                  else:
+                      open(G, 'w', encoding='utf-8').write(s2)
+                      print(G + ': minifyEnabled/shrinkResources/proguardFiles added.')
+
+              pg_path = 'android/app/proguard-rules.pro'
+              existing = open(pg_path, encoding='utf-8').read() if os.path.isfile(pg_path) else ''
+              if '-- Added by apk-builder dex hardening --' not in existing:
+                  rules = chr(10).join([
+                      '# -- Added by apk-builder dex hardening -- R8 rules for the Android/Kotlin wrapper.',
+                      '# This does NOT touch Dart logic (lives in libapp.so) -- that needs --obfuscate on the',
+                      '# flutter build command, which this same workflow step enables for this app.',
+                      '-keep class io.flutter.** { *; }',
+                      '-dontwarn io.flutter.embedding.**',
+                      '-keep class ' + app_id + '.MainActivity { *; }',
+                      '-keep class com.google.firebase.** { *; }',
+                      '-keep class com.google.android.gms.** { *; }',
+                      '-dontwarn com.google.firebase.**',
+                      '-dontwarn com.google.android.gms.**',
+                      '-keepclassmembers class * {',
+                      '    @io.flutter.plugin.common.MethodChannel.MethodCallHandler <methods>;',
+                      '}',
+                      '-dontwarn kotlinx.serialization.**',
+                      '-dontwarn io.ktor.**',
+                      '-dontwarn okhttp3.**',
+                      '-dontwarn okio.**',
+                      '-keepattributes SourceFile,LineNumberTable',
+                      '-renamesourcefileattribute SourceFile',
+                      '',
+                  ])
+                  with open(pg_path, 'a', encoding='utf-8') as f:
+                      f.write((chr(10) if existing and not existing.endswith(chr(10)) else '') + rules)
+                  print(pg_path + ': dex-hardening rules added.')
+              else:
+                  print(pg_path + ': dex-hardening rules already present.')
+          PYEOF
+            echo "WZH_EXTRA_FLUTTER_FLAGS= --obfuscate --split-debug-info=build/symbols" >> "$GITHUB_ENV"
           fi
           # Project-supplied Android tweaks (app name, icon, media permissions, minSdk), if the project ships a patch_android.py.
           if [ -f patch_android.py ]; then
             python3 patch_android.py || echo "patch_android.py failed - continuing without it"
           fi
           flutter pub get
+
+      - name: Write android/key.properties for Flutter Gradle signing
+        working-directory: ${{ env.FLUTTER_PROJECT }}
+        run: |
+          mkdir -p android
+          KS="$HOME/.android/release-keystore/release.jks"
+          PASS="$(cat $HOME/.android/release-keystore/release.pass)"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=release\nkeyPassword=%s\n' \
+            "$KS" "$PASS" "$PASS" > android/key.properties
+          echo "Written android/key.properties (storeFile=$KS)"
 
       # flutter-action exports FLUTTER_ROOT but the Flutter Gradle plugin reads
       # flutter.sdk from local.properties instead — without this the Gradle
@@ -685,7 +834,7 @@ jobs:
           while true; do
             set +e
             set -o pipefail
-            flutter build apk --debug 2>&1 | tee /tmp/flutter-build.log
+            flutter build apk --release --target-platform android-arm,android-arm64 $WZH_EXTRA_FLUTTER_FLAGS --build-number=1797674081 2>&1 | tee /tmp/flutter-build.log
             code=$?
             set -e
             if [ "$code" -eq 0 ]; then exit 0; fi
@@ -711,7 +860,7 @@ jobs:
       - name: Verify APK exists
         working-directory: ${{ env.FLUTTER_PROJECT }}
         run: |
-          APK="build/app/outputs/flutter-apk/app-debug.apk"
+          APK="build/app/outputs/flutter-apk/app-release.apk"
           if [ ! -f "$APK" ]; then
             echo "::error::Expected APK not found at $APK — check the flutter build output above."
             # Also search broadly for any .apk in case the output path changed.
@@ -720,10 +869,45 @@ jobs:
           fi
           echo "APK ready: $(du -sh "$APK" | cut -f1) — $APK"
 
+      - name: Finalize
+        env:
+          GH_TOKEN: ${{ secrets.ASSETS_REPO_TOKEN }}
+        run: |
+          set -eo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            exit 1
+          fi
+          TAG="builds"
+          RUN_PREFIX="${{ github.run_id }}"
+          APK="${{ env.FLUTTER_PROJECT }}/build/app/outputs/flutter-apk/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            exit 1
+          fi
+          STAGE=$(mktemp -d)
+          cp "$APK" "$STAGE/${RUN_PREFIX}-$(basename "$APK")"
+          gh release view "$TAG" --repo "aosuxsn/kfkdxjs-dl" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "aosuxsn/kfkdxjs-dl" \
+              --title "Build downloads" \
+              --notes "Auto-managed release used to host finished build downloads."
+          gh release upload "$TAG" "$STAGE"/*.apk \
+            --repo "aosuxsn/kfkdxjs-dl" --clobber >/dev/null 2>&1
+
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: debug-apk
-          path: ${{ env.FLUTTER_PROJECT }}/build/app/outputs/flutter-apk/app-debug.apk
+          name: release-apk
+          path: ${{ env.FLUTTER_PROJECT }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 1
+
+      # Only produced for this app's own build (see $WZH_EXTRA_FLUTTER_FLAGS above). Needed to
+      # de-obfuscate a future crash's stack trace with `flutter symbolize`; keep it private and
+      # don't commit it anywhere public, since it's effectively the reverse of the obfuscation.
+      - name: Upload Dart debug symbols (for de-obfuscating crash reports later)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-debug-symbols-${{ github.run_id }}
+          path: ${{ env.FLUTTER_PROJECT }}/build/symbols
+          if-no-files-found: ignore
+          retention-days: 90
