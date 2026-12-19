@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AIScreenTranslator" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:statusBarColor">#0B1030</item>
+        <item name="android:navigationBarColor">#06222F</item>
+        <item name="android:windowBackground">@drawable/bg_aurora_window</item>
+    </style>
+
+    <style name="Theme.AIScreenTranslator.Transparent" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI Screen Translator</string>
+    <string name="notification_channel_name">Screen Translation Service</string>
+    <string name="notification_channel_desc">แสดงสถานะการทำงานของระบบจับภาพและแปลหน้าจอแบบเรียลไทม์</string>
+    <string name="notification_title_instant">AI Screen Translator พร้อมใช้งาน (Instant)</string>
+    <string name="notification_title_live">AI Screen Translator กำลังแปลสด (Live)</string>
+    <string name="notification_text_active">แตะปุ่มลอยเพื่อแปลหน้าจอ หรือกดหยุดได้ตลอดเวลา</string>
+    <string name="notification_action_stop">หยุดการทำงาน</string>
+    <string name="notification_action_toggle_live">สลับโหมดสด</string>
+</resources>
