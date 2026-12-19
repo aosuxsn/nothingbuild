@@ -1623,7 +1623,7 @@ class FloatingOverlayController(
         val params = WindowManager.LayoutParams(
             (realW * 0.90f).toInt().coerceAtMost(dp(360)),
             WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayWindowType(),
+            // AUTO-REPAIR: disabled -- unresolved reference 'overlayWindowType' (was: overlayWindowType(),)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {

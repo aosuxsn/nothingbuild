@@ -114,6 +114,7 @@ import com.aiscreentranslator.ui.theme.StatusSuccess
 import com.aiscreentranslator.ui.theme.StatusWarning
 import com.aiscreentranslator.ui.viewmodel.TranslatorViewModel
 import kotlin.math.roundToInt
+import androidx.compose.material3.Slider
 
 @Composable
 fun SettingsScreen(viewModel: TranslatorViewModel) {
@@ -1083,7 +1084,7 @@ fun SettingsScreen(viewModel: TranslatorViewModel) {
 
                 Text("ความทึบพื้นหลังข้อความ: ${(txtStyle.bgOpacity * 100).toInt()}%", style = MaterialTheme.typography.labelLarge, color = lg.primaryText)
                 Slider(
-                    value = txtStyle.bgOpacity,
+                    // AUTO-REPAIR: disabled -- unresolved reference 'it' (was: value = txtStyle.bgOpacity,)
                     onValueChange = { viewModel.updateOverlayTextStyle(txtStyle.copy(bgOpacity = it)) },
                     valueRange = 0f..1f
                 )

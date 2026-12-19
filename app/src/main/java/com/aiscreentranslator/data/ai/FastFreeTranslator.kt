@@ -950,10 +950,10 @@ class FastFreeTranslator(
             val lower = trimmed.lowercase().trimEnd(':', '!', '.', '>')
             exactEnglishUiTh[lower]?.let { return it }
             // Handle patterns like "粉丝+9999", "999人点赞"
-            Regex("^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)$").matchEntire(trimmed)?.let { m ->
+            Regex("^(?:粉丝|粉絲)\\s*([+\\-]?\\d+[kKmM万萬]?)\$").matchEntire(trimmed)?.let { m ->
                 return "แฟนคลับ ${m.groupValues[1]}"
             }
-            Regex("^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)$").matchEntire(trimmed)?.let { m ->
+            Regex("^(\\d+[kKmM万萬]?)\\s*人?\\s*(?:点赞|點讚)\$").matchEntire(trimmed)?.let { m ->
                 return "${m.groupValues[1]} คนกดไลก์"
             }
             return null

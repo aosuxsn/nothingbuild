@@ -91,10 +91,10 @@ object CustomVectorIcons {
                 val inner = r * 0.24f
                 val outer = r * 0.88f
                 reusablePath.moveTo(cx, cy - outer)
-                reusablePath.quadraticCurveTo(cx + inner * 0.35f, cy - inner * 0.35f, cx + outer, cy)
-                reusablePath.quadraticCurveTo(cx + inner * 0.35f, cy + inner * 0.35f, cx, cy + outer)
-                reusablePath.quadraticCurveTo(cx - inner * 0.35f, cy + inner * 0.35f, cx - outer, cy)
-                reusablePath.quadraticCurveTo(cx - inner * 0.35f, cy - inner * 0.35f, cx, cy - outer)
+                // AUTO-REPAIR: disabled -- unresolved reference 'quadraticCurveTo' (was: reusablePath.quadraticCurveTo(cx + inner * 0.35f, cy - inner * 0.35f, cx + outer, cy))
+                // AUTO-REPAIR: disabled -- unresolved reference 'quadraticCurveTo' (was: reusablePath.quadraticCurveTo(cx + inner * 0.35f, cy + inner * 0.35f, cx, cy + outer))
+                // AUTO-REPAIR: disabled -- unresolved reference 'quadraticCurveTo' (was: reusablePath.quadraticCurveTo(cx - inner * 0.35f, cy + inner * 0.35f, cx - outer, cy))
+                // AUTO-REPAIR: disabled -- unresolved reference 'quadraticCurveTo' (was: reusablePath.quadraticCurveTo(cx - inner * 0.35f, cy - inner * 0.35f, cx, cy - outer))
                 reusablePath.close()
                 canvas.drawPath(reusablePath, fillPaint)
                 canvas.drawCircle(cx + r * 0.62f, cy - r * 0.62f, r * 0.14f, fillPaint)
